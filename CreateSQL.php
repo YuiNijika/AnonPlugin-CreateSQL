@@ -1,13 +1,12 @@
 <?php
+/**
+ * Plugin Name: CreateSQL
+ * Plugin Description: 同步创建useSQL中的数据表
+ * Version: 1.0.0
+ * Author: YuiNijika
+ * Plugin URI: https://github.com/YuiNijika/AnonPlugin-CreateSQL
+ */
 if (!defined('ANON_ALLOWED_ACCESS')) exit;
-
-const Anon_PluginMeta = [
-    'name' => 'CreateSQL',
-    'description' => '同步创建useSQL中的数据表',
-    'version' => '1.0.0',
-    'author' => 'YuiNijika',
-    'url' => 'https://github.com/YuiNijika/AnonPlugin-CreateSQL',
-];
 
 class Anon_Plugin_CreateSQL
 {
@@ -16,15 +15,12 @@ class Anon_Plugin_CreateSQL
      */
     public static function init()
     {
-        // 注册同步创建表的路由
         Anon::route('/plugin/createsql/sync', function () {
-            // 检查登录状态
             if (!Anon::isLoggedIn()) {
                 Anon::error('请先登录', [], 401);
                 return;
             }
 
-            // 检查管理员权限
             $userId = Anon::userId();
             if (!$userId) {
                 Anon::error('无法获取用户ID', [], 401);
@@ -46,6 +42,7 @@ class Anon_Plugin_CreateSQL
         }, [
             'requireLogin' => true,
             'method' => ['POST', 'GET'],
+            'token' => false,
         ]);
     }
 
@@ -56,14 +53,19 @@ class Anon_Plugin_CreateSQL
     public static function syncTables(): array
     {
         $db = new Anon_Database();
-        $sqlConfig = Anon_SqlConfig::load();
+        
+        try {
+            $sqlConfig = Anon_SqlConfig::load();
+        } catch (RuntimeException $e) {
+            throw new RuntimeException("无法加载 SQL 配置: " . $e->getMessage());
+        }
+        
         $results = [];
         $prefix = defined('ANON_DB_PREFIX') ? ANON_DB_PREFIX : '';
 
         foreach ($sqlConfig as $tableKey => $sql) {
             try {
-                // 解析 SQL 获取表名
-                $tableName = self::extractTableName($sql, $prefix);
+                $tableName = Anon_SqlConfig::extractTableName($sql, $prefix);
                 
                 // 检查表是否存在
                 if ($db->tableExists($tableName)) {
@@ -75,8 +77,8 @@ class Anon_Plugin_CreateSQL
                     continue;
                 }
 
-                // 解析 SQL 提取字段定义和表选项
-                $parsed = self::parseCreateTableSql($sql, $prefix);
+                // 方法解析 SQL
+                $parsed = Anon_SqlConfig::parseCreateTableSql($sql, $prefix);
                 
                 // 使用查询构建器创建表
                 $db->db($tableName)->createTable($parsed['columns'], $parsed['options']);
@@ -96,156 +98,6 @@ class Anon_Plugin_CreateSQL
         }
 
         return $results;
-    }
-
-
-    /**
-     * 从 SQL 中提取表名
-     * @param string $sql SQL 语句
-     * @param string $prefix 表前缀
-     * @return string 表名
-     */
-    private static function extractTableName(string $sql, string $prefix): string
-    {
-        // 匹配 CREATE TABLE IF NOT EXISTS `{prefix}table_name`
-        if (preg_match('/CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`?([^`\s]+)`?/i', $sql, $matches)) {
-            $tableName = $matches[1];
-            // 替换 {prefix} 占位符
-            $tableName = str_replace('{prefix}', $prefix, $tableName);
-            return $tableName;
-        }
-        
-        throw new RuntimeException("无法从 SQL 中提取表名");
-    }
-
-    /**
-     * 解析 CREATE TABLE SQL 语句
-     * @param string $sql SQL 语句
-     * @param string $prefix 表前缀
-     * @return array 包含 columns 和 options 的数组
-     */
-    private static function parseCreateTableSql(string $sql, string $prefix): array
-    {
-        // 提取字段定义部分（括号内的内容）
-        if (!preg_match('/CREATE TABLE[^(]*\(([^)]+)\)/is', $sql, $matches)) {
-            throw new RuntimeException("无法解析 SQL 字段定义");
-        }
-
-        $columnSection = $matches[1];
-        
-        // 提取表选项
-        $options = self::extractTableOptions($sql);
-        
-        // 解析字段定义
-        $columns = self::parseColumns($columnSection);
-
-        return [
-            'columns' => $columns,
-            'options' => $options
-        ];
-    }
-
-    /**
-     * 提取表选项（ENGINE, CHARSET, COLLATE）
-     * @param string $sql SQL 语句
-     * @return array
-     */
-    private static function extractTableOptions(string $sql): array
-    {
-        $options = [
-            'engine' => 'InnoDB',
-            'charset' => 'utf8mb4',
-            'collate' => 'utf8mb4_unicode_ci',
-            'ifNotExists' => true
-        ];
-
-        // 提取 ENGINE
-        if (preg_match('/ENGINE\s*=\s*(\w+)/i', $sql, $matches)) {
-            $options['engine'] = $matches[1];
-        }
-
-        // 提取 CHARSET
-        if (preg_match('/CHARSET\s*=\s*(\w+)/i', $sql, $matches)) {
-            $options['charset'] = $matches[1];
-        }
-
-        // 提取 COLLATE
-        if (preg_match('/COLLATE\s*=\s*([^\s]+)/i', $sql, $matches)) {
-            $options['collate'] = $matches[1];
-        }
-
-        return $options;
-    }
-
-    /**
-     * 解析字段定义
-     * @param string $columnSection 字段定义部分
-     * @return array 字段定义数组
-     */
-    private static function parseColumns(string $columnSection): array
-    {
-        $columns = [];
-        
-        // 按逗号分割字段，但要注意处理括号内的内容（如函数调用）
-        $parts = self::splitColumnDefinitions($columnSection);
-        
-        foreach ($parts as $part) {
-            $part = trim($part);
-            
-            // 跳过索引定义（INDEX, UNIQUE, PRIMARY KEY 等）
-            if (preg_match('/^\s*(INDEX|UNIQUE|PRIMARY\s+KEY|FOREIGN\s+KEY|KEY)\s+/i', $part)) {
-                continue;
-            }
-            
-            // 解析字段定义：`field_name` TYPE [NOT NULL] [DEFAULT value] [AUTO_INCREMENT] [PRIMARY KEY] [COMMENT 'comment']
-            if (preg_match('/`([^`]+)`\s+(.+)/i', $part, $matches)) {
-                $fieldName = $matches[1];
-                $fieldDef = trim($matches[2]);
-                
-                // 将字段定义作为字符串直接使用（查询构建器会验证安全性）
-                $columns[$fieldName] = $fieldDef;
-            }
-        }
-
-        return $columns;
-    }
-
-    /**
-     * 分割字段定义
-     * @param string $columnSection 字段定义部分
-     * @return array
-     */
-    private static function splitColumnDefinitions(string $columnSection): array
-    {
-        $parts = [];
-        $current = '';
-        $depth = 0;
-        $length = strlen($columnSection);
-
-        for ($i = 0; $i < $length; $i++) {
-            $char = $columnSection[$i];
-            
-            if ($char === '(') {
-                $depth++;
-                $current .= $char;
-            } elseif ($char === ')') {
-                $depth--;
-                $current .= $char;
-            } elseif ($char === ',' && $depth === 0) {
-                if (trim($current) !== '') {
-                    $parts[] = $current;
-                }
-                $current = '';
-            } else {
-                $current .= $char;
-            }
-        }
-
-        if (trim($current) !== '') {
-            $parts[] = $current;
-        }
-
-        return $parts;
     }
 
     /**
